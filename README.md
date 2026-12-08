@@ -185,6 +185,13 @@ __global__ void GEMM2(float* C, const float* A, const float* B, int M, int N, in
     }
     if (row < M && col < N) C[row * N + col] = sum;
 }
+
+void launch_GEMM2(float* C, const float* A, const float* B, int M, int N, int K) {
+    dim3 block(32, 32);
+    dim3 grid(ceil_div(N, 32), ceil_div(M, 32));
+    GEMM2<<<grid, block>>>(C, A, B, M, N, K);
+    cudaCheck(cudaGetLastError());
+}
 ```
 
 | 版本 | 耗时(ms) | TFLOPS | 占cuBLAS % |
@@ -208,7 +215,7 @@ A tile 的每个元素被 ty 方向的 32 个线程共用，B tile 的每个元�
 
 **GEMM2** 虽然优化了全局访存量，但每线程只算 1 个输出元素。内层 k 循环里每做 1 次 FMA 要读 2 次共享内存（Ads、Bds 各 1 次），计算访存比是 1:2，SM 的浮点运算单元每工作 1 拍就要等 2 次访存，大量空闲。
 
-如果让一个线程同时算多个输出，读进寄存器的数据可以被多个累加器反复使用，这样每次访存能换来多次 FMA，这就是线程粗化（thread tiling）。
+如果让一个线程同时算多个输出，读进寄存器的数据可以被多个累加器反复使用，从而使一次共享内存读取服务多次 FMA，提升计算访存比、提高 ALU 利用率，同时摊薄了循环、寻址等固定开销。这就是线程粗化（thread tiling）。
 
 >寄存器是比共享内存更快的一级存储，把数据放到寄存器里复用，是后续优化的地基。
 
@@ -262,6 +269,13 @@ __global__ void GEMM3(float* C, const float* A, const float* B, int M, int N, in
     // 每线程沿 M 方向写入 TM 个输出
     for (int i = 0; i < TM; i++)
         C[(blockIdx.y * BM + ty * TM + i) * N + blockIdx.x * BN + tx] = val[i];
+}
+
+void launch_GEMM3(float* C, const float* A, const float* B, int M, int N, int K) {
+    dim3 block(32, 16);  // x轴: BN=32 列；y轴: BM/TM=16
+    dim3 grid(ceil_div(N, 32), ceil_div(M, 128));
+    GEMM3<<<grid, block>>>(C, A, B, M, N, K);
+    cudaCheck(cudaGetLastError());
 }
 ```
 
@@ -320,6 +334,13 @@ __global__ void GEMM4(float* C, const float* A, const float* B, int M, int N, in
     for (int i = 0; i < TM; i++)
         for (int j = 0; j < TN; j++)
             C[(blockIdx.y * BM + ty * TM + i) * N + blockIdx.x * BN + tx * TN + j] = val[i][j];
+}
+
+void launch_GEMM4(float* C, const float* A, const float* B, int M, int N, int K) {
+    dim3 block(16, 16);
+    dim3 grid(ceil_div(N, 128), ceil_div(M, 128));
+    GEMM4<<<grid, block>>>(C, A, B, M, N, K);
+    cudaCheck(cudaGetLastError());
 }
 ```
 
@@ -438,7 +459,7 @@ __global__ void GEMM6(float* C, const float* A, const float* B, int M, int N, in
     for (int tile = 0; tile < K; tile += BK) {
         // 使用 float4 向量化加载 A，减少访存指令
         for (int i = tid; i < BM * (BK / 4); i += blockDim.x * blockDim.y) {
-            // i 是 float4 的索引，k 是 float4 的起始列号，k 一定是 4 的倍数
+            // i 是 float4 的索引；k 是 float4 的起始列号，k 一定是 4 的倍数
             int m = i / (BK / 4), k = (i % (BK / 4)) * 4;
             *(float4*)&Ads[m][k] = *(const float4*)&A[(blockIdx.y * BM + m) * K + tile + k];
         }
@@ -481,7 +502,7 @@ __global__ void GEMM6(float* C, const float* A, const float* B, int M, int N, in
 | GEMM5 | 21.00 | 6.55 | 66.5% |
 | GEMM6 | 20.88 | 6.58 | 66.8% |
 
-> 所有尺寸的 GEMM6 经向量化优化后，性能数据均比 GEMM5 有显著提升，唯有这 4096 尺寸下，GEMM6 版本未见明显变化。查询了 SASS，GEMM5 加载和写回用的是 LDG.E 和 STG.E，GEMM6 用的是 STG.E.128 和 LDG.E.128，加载与写回指令确实减少，说明优化本身是生效的。可能是 4096 尺寸下编译器把 GEMM5 的代码调度到了异常好的状态，计算已能掩盖住全局加载，指令不是关键瓶颈。（我相信计算机没有秘密，然时间有限，不愿在此点上继续深究）
+> 所有尺寸的 GEMM6 经向量化优化后，性能数据均比 GEMM5 有显著提升，唯有这 4096 尺寸下，GEMM6 版本未见明显变化。查询了 SASS，GEMM5 加载和写回用的是 LDG.E 和 STG.E，GEMM6 用的是 LDG.E.128 和 STG.E.128，加载与写回指令确实减少，说明优化本身是生效的。可能是 4096 尺寸下编译器把 GEMM5 的代码调度到了异常好的状态，计算已能掩盖住全局加载，指令不是关键瓶颈。（我相信计算机没有秘密，然时间有限，未在此点上继续深究）
 
 
 <a name="gemm6b"></a>
@@ -521,8 +542,8 @@ SASS（计算阶段，原B侧 LDS → LDS.128）：
 ```
 LDS R.., [R77]           // A 侧标量读（跨行，不连续，无法合并，还是LDS）
 LDS.128 R.., [R76]       // B 侧 8 个连续元素 → 编译器自动合并成 2 条 128 位
-LDS R.., [R77+0x80*i]    // A 侧其余 7 个
-LDS.128 R.., [R76+0x10]
+LDS R.., [R77+0x80*i]    // A 侧其余 7 个 LDS
+LDS.128 R.., [R76+0x10]  // B 侧第 2 个 128 位
 FFMA
 ```
 
@@ -535,9 +556,19 @@ FFMA
 
 ## 关于共享内存 Bank 冲突（GEMM7、GEMM7B、GEMM8）
 
-共享内存被组织成 32 个 bank。一个 warp 访问共享内存时，如果 32 个线程落在 32 个不同 bank，一次就能取完；如果有多个线程落在同一个 bank，硬件只能把它们串行化排队执行，叫 **bank conflict**。
+GPU 的共享内存在硬件上被划分为 32 个独立的存储体（Bank），每个 Bank 单周期最多可完成一次 4 字节（32bit）的数据读写。
 
->冲突路数 = 同一 bank 上串行的线程数量，n 路冲突意味着吞吐量掉到理论值的 1/n。
+地址映射规则：连续的 4 字节数据依次分配到 Bank 0 ~ Bank 31，第 33 个 4 字节再回到 Bank 0，循环往复。
+
+>公式：`bank_id = (地址 / 4) % 32`，即「4 字节字索引对 32 取模」就是该地址所属的 Bank 编号。
+
+当一个 Warp（32 线程）发起共享内存读请求时，如果 32 个线程的访问地址恰好落在 32 个不同的 Bank 上，硬件可以在单个周期内并行完成全部读取，共享内存吞吐量达到理论峰值。
+
+如果同一个 Warp 内有多个线程，访问了**同一个 Bank 下的不同地址**，硬件无法并行响应，只能将请求串行化排队执行，这就是 **Bank Conflict（Bank 冲突）**。
+
+>冲突路数（n-way） = 同一 bank 上串行排队的线程数量。n 路冲突意味着吞吐量掉到理论峰值的 1/n。
+
+特例：多个线程读取**完全相同的地址**时，硬件会触发广播机制，一次读取分发给所有线程，不算 Bank 冲突。
 
 ![bank 冲突](images/bank_conflict.png)
 
@@ -571,7 +602,7 @@ GPU 的一条指令不是 1 个线程在执行，而是一个 warp（32 个线�
 
 float4 要搬的数据量（512B）超过硬件单周期的极限（128B），必须分 4 趟，**每一趟就是一个 wavefront（波）**。
 
-标量访问时 32 个线程刚好一趟；128 位访问时拆成 8 个线程一趟（128B ÷ 16B）。
+标量访问时 32 个线程刚好一趟；128 位访问时则拆成 8 个线程一趟（128B ÷ 16B）。
 
 **5. NCU 的 way 怎么算？**
 
@@ -708,8 +739,9 @@ GEMM7 已经把 B 布局改成了 [BN][BK]。既然引起了冲突，就来消�
 for (int k = 0; k < BK; k += 4) {}
 
 // GEMM7B：用 k_offset 旋转，wavefront 内 8 个线程从不同的 k 开始，打散 bank
+// 每个线程的循环起点 = 自己的tid × 4；终点 = BK + 起点，保证总循环次数和原来一样（都是 BK/4 次）
 for (int k_offset = tid * 4; k_offset < BK + tid * 4; k_offset += 4) {
-    int k = k_offset % BK;
+    int k = k_offset % BK;  // 超出 BK 就绕回，相当于循环移位
     // ...其他代码全部一样
 }
 ```
