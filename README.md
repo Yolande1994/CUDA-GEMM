@@ -349,7 +349,11 @@ void launch_GEMM4(float* C, const float* A, const float* B, int M, int N, int K)
 | GEMM3 | 36.54 | 3.76 | 38.2% |
 | GEMM4 | 21.25 | 6.47 | 65.7% |
 
-**注意**：线程粗化因子也不是越大越好，因子越大，累加器占用的寄存器数量越多，occupancy 开始下降，这会降低 SM 中可供切换的 warp 数量，使延迟隐藏能力降低。
+**注意，只有当粗化的收益大于其带来的损失时，粗化才是值得的**：
+1. 线程粗化只对有数据复用的计算有效，向量加法等无复用场景没用。
+2. 线程粗化因子越大，线程并行度越低，进而导致硬件资源利用率降低。
+3. 线程粗化因子设置过大，累加器占用的寄存器数量更多，可能导致 occupancy 下降，这会降低 SM 中可供切换的 warp 数量，使延迟隐藏能力降低。  
+> 总之，不同的设备有不同数量的执行资源，最好的粗化因子通常也因不同设备与不同数据集而异。因此当应用线程粗化时，其可拓展性变得并不明显。
 
 <br>
 
@@ -810,8 +814,6 @@ auto swizzle = [](int n, int k) {
 - 现在：不同行的同一列 k，映射到不同物理列 → bank 均匀散开，冲突基本消除；
 - 额外好处：写入和读取用同一套映射规则，加载阶段的写冲突、计算阶段的读冲突可以一次性解决。
 
-> 概括：用「每 8 行一个指纹」去异或「float4 列块号」，在不破坏向量化、不改变逻辑的前提下，把同列数据打散到不同 bank，一次性解决转置布局带来的读写两侧 bank 冲突。
-
 **完整代码：**
 
 ```cpp
@@ -824,13 +826,11 @@ __global__ void GEMM8(float* C, const float* A, const float* B, int M, int N, in
     int tid = ty * blockDim.x + tx;
 
     // 本版核心：XOR Swizzle 地址映射，以 float4 为粒度，不破坏对齐
-    // 输入：n 行号（BN 方向），k 列号（BK 方向，4 的倍数）
-    // 输出：搅乱后的新列号，仍是 4 的倍数，float4 读取仍对齐
     auto swizzle = [](int n, int k) {
         int c   = k >> 2;               // 算 k 在第几块 float4 里（0~7）
         int off = k & 3;                // 算 k 在块里是第几个元素（0~3）
         int sc  = c ^ ((n >> 3) & 7);   // 用行号把列块号搅乱
-        return (sc << 2) | off;         // 拼回最终的列号（仍是 4 的倍数）
+        return (sc << 2) | off;         // 拼回最终的列号（4 的倍数）
     };
 
     float val[TM][TN] = {0.0f};
@@ -1334,7 +1334,7 @@ __global__ void GEMM10(float* C, const float* A, const float* B, int M, int N, i
 
 本版将 A 路改用 cp.async 从全局直接拷进共享（不占寄存器、无寄存器依赖），其余地方全部不变。
 
-> **"混合"的含义**：DMA（cp.async）省寄存器但不灵活，寄存器（LDG+STS）灵活但要占寄存器。因此：A 无需转置 → DMA；B 要转置 → 寄存器。
+> **"混合"的含义**：cp.async 省寄存器但不灵活，手动LDG+STS 灵活但要占寄存器。因此：A 无需转置 → 用 DMA；B 要转置 → 用寄存器。
 
 ```cpp
 __global__ void GEMM10B(float* C, const float* A, const float* B, int M, int N, int K) {
@@ -1449,7 +1449,7 @@ __global__ void GEMM10B(float* C, const float* A, const float* B, int M, int N, 
 | GEMM10 | 17.79 | 7.73 | 78.5% |
 | GEMM10B | 16.82 | 8.17 | 83.0% |
 
-A 侧的 `LDG→寄存器→STS` 换成一条 cp.async，指令数减少、DMA 不占 warp 资源、省掉约 4 个 float4 预取寄存器（155→141）。native 下仍有稳定提升。
+A 侧的 `LDG→寄存器→STS` 换成一条 cp.async，DMA 不占 warp 资源，所以指令数减少、省掉约 4 个 float4 预取寄存器（155→141）。性能有稳定提升。
 
 <br>
 
@@ -1573,7 +1573,7 @@ __global__ void GEMM11(float* C, const float* A, const float* B, int M, int N, i
         *(float4*)&b_frag[0][n] = *(const float4*)&Bds[0][0][tile_n + n];
 
     // ------ 主循环：两层流水嵌套 ------
-    for (int tile = 0; tile < K; tile += BK) {    // 外层循环（tile 级）：一次搬 32 行 k 的整块数据（tile），在 "全局→共享" 之间双缓冲交替
+    for (int tile = 0; tile < K; tile += BK) {   // 外层循环（tile 级）：一次搬 32 行 k 的整块数据（tile），在 "全局→共享" 之间双缓冲交替
         int next_tile = tile + BK;
         int next_buf = 1 - buf;
         // 一层流水：提前发 next tile 的全局 LDG（不等，数据在途）
@@ -1581,9 +1581,9 @@ __global__ void GEMM11(float* C, const float* A, const float* B, int M, int N, i
             issue_gmem_load(next_tile);
         // 二层流水：内层 bk 循环，fragment 级流水
         #pragma unroll
-        for (int bk = 0; bk < BK - 1; bk++) {    // 内层循环（bk 级）：一次扫 1 行 k 的 fragment，在 "共享→寄存器" 之间双缓冲交替，边预取边算
+        for (int bk = 0; bk < BK - 1; bk++) {   // 内层循环（bk 级）：一次扫 1 行 k 的 fragment，在 "共享→寄存器" 之间双缓冲交替，边预取边算
             issue_frag_load(buf, bk);  // 预取 bk+1 的 fragment（不等）
-            commit_frag_fma(bk);        // 计算 bk 的 FMA
+            commit_frag_fma(bk);       // 计算 bk 的 FMA
         }
         commit_frag_fma(BK - 1);  // 最后一行 bk=31，没下一行可预取，直接算
         // 一层流水：next tile 落共享内存
@@ -1776,7 +1776,7 @@ __global__ void GEMM11B(float* C, const float* A, const float* B, int M, int N, 
 | GEMM11 | 17.80 | 7.72 | 78.4% |
 | GEMM11B | 16.39 | 8.39 | 85.2% |
 
-GEMM11B 在 native 下也有效，因为 cp.async 是编译器无法帮忙做的，这个增量不依赖编译目标。
+GEMM11B 在 native 下也有效，因为 cp.async 是编译器无法帮忙做的，这个优化不依赖编译目标。  
 而且 GEMM9 时期 LSU 带宽充裕，软件加载的指令开销被流水充分隐藏；到 GEMM11 两级流水后，共享内存管线已被 fragment 读取吃满，B 侧每轮的软件写变成抢带宽的负担 —— 换 cp.async 后管线带宽让给 fragment 读取，收益更明显。
 
 <br>
@@ -1788,8 +1788,23 @@ GEMM11B 在 native 下也有效，因为 cp.async 是编译器无法帮忙做的
 在本机上选择出最优尺寸：BK：32→16，TM：8→16，TN 保持 8，线程 256→128。
 
 **改动**：
-1. **K 分块收窄**：双缓冲共享内存从 64 KB 减半到 32 KB；K 循环次数翻倍，流水线的步长更细，隐藏延迟的效果更好；
-2. **计算粒度放大**：每线程负责的输出从 64 个增到 128 个（16×8），工作量翻倍，线程数减半，单线程指令级并行（ILP）更强，编译器更容易排满流水线。
+1. **K 分块收窄**：BK 从 32 降至 16，双缓冲共享内存从 64 KB 减半到 32 KB
+2. **计算粒度放大**：单线程输出从 8×8 = 64 个增至 16×8 = 128 个，block 总线程数从 256 减半到 128
+
+```cpp
+void launch_GEMM12(float* C, const float* A, const float* B, int M, int N, int K) {
+    dim3 block(16, 8);
+    dim3 grid(ceil_div(N, 128), ceil_div(M, 128));
+    constexpr size_t smem_size = (2 * 16 * 128 + 2 * 16 * 128) * sizeof(float);
+    static bool attr_ready = false;
+    if (!attr_ready) {
+        cudaFuncSetAttribute(GEMM12, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size);
+        attr_ready = true;
+    }
+    GEMM12<<<grid, block, smem_size>>>(C, A, B, M, N, K);
+    cudaCheck(cudaGetLastError());
+}
+```
 
 ```cpp
 __global__ void GEMM12(float* C, const float* A, const float* B, int M, int N, int K) {
@@ -1918,9 +1933,18 @@ __global__ void GEMM12(float* C, const float* A, const float* B, int M, int N, i
 | GEMM11B | 16.39 | 8.39 | 85.2% |
 | GEMM12 | 12.67 | 10.85 | 110.2% |
 
-> TM 翻倍后，每线程需要的累加器数量翻倍，寄存器占用暴增到 247（硬件上限 255），但本机已经固定一个 SM 处理一个 block，即使拉满寄存器也不会再影响占用率。
+| 指标 | GEMM11B | GEMM12 |
+| --- | ---: | ---: | ---: |
+| 计算单元吞吐占比 | 58.77% | 76.33% |
+| 每条指令平均周期 | 3.34 | 2.56 |
+| LSU 入口拥塞次数 | 7316 | 1556 |
+| MIO 队列拥塞次数 | 162099 | 44600 |
+| 实际占用率 | 16.66% | 16.52% |
 
-BK 收窄让流水步长更细，TM 放大让单线程 ILP 更强。两个方向的调整收益叠加，在本机上首次超过 cuBLAS。
+> TM 翻倍后，每线程需要的累加器数量翻倍，寄存器占用暴增到 247（硬件上限 255），但本机已经固定一个 SM 处理一个 block，即使拉满寄存器也不会再影响占用率，所以干脆拉满。
+
+- **计算密度提升**：单线程累加器数量翻倍，一次共享内存读取可以服务两倍的 FMA 运算，摊薄了地址计算与循环开销，FMA 单元空闲减少。
+- **访存管道疏通**：BK 收窄 + 线程数减半，降低了 LSU 与 MIO 队列拥塞，warp 指令发射更连贯。
 
 <br>
 
