@@ -1334,7 +1334,7 @@ __global__ void GEMM10(float* C, const float* A, const float* B, int M, int N, i
 
 本版将 A 路改用 cp.async 从全局直接拷进共享（不占寄存器、无寄存器依赖），其余地方全部不变。
 
-> **"混合"的含义**：cp.async 省寄存器但不灵活，手动LDG+STS 灵活但要占寄存器。因此：A 无需转置 → 用 DMA；B 要转置 → 用寄存器。
+> **"混合"的含义**：cp.async 省寄存器但不灵活，手动 LDG+STS 灵活但要占寄存器。因此：A 无需转置 → 用 DMA；B 要转置 → 用寄存器。
 
 ```cpp
 __global__ void GEMM10B(float* C, const float* A, const float* B, int M, int N, int K) {
@@ -1934,7 +1934,7 @@ __global__ void GEMM12(float* C, const float* A, const float* B, int M, int N, i
 | GEMM12 | 12.67 | 10.85 | 110.2% |
 
 | 指标 | GEMM11B | GEMM12 |
-| --- | ---: | ---: | ---: |
+| --- | ---: | ---: | 
 | 计算单元吞吐占比 | 58.77% | 76.33% |
 | 每条指令平均周期 | 3.34 | 2.56 |
 | LSU 入口拥塞次数 | 7316 | 1556 |
